@@ -1,6 +1,7 @@
 package com.lucy.cookienotes
 
 import android.app.*
+import android.net.Uri
 import android.os.Bundle
 import android.content.*
 import android.graphics.Color
@@ -26,6 +27,7 @@ import javax.crypto.spec.GCMParameterSpec
 data class Account(val id: Long, var username: String, var cookie: String, var label: String, var note: String)
 
 class MainActivity : Activity() {
+    private val PICK_FILES = 41
     private val bg = Color.rgb(16, 16, 20)
     private val panel = Color.rgb(29, 29, 37)
     private val panel2 = Color.rgb(38, 38, 48)
@@ -40,6 +42,7 @@ class MainActivity : Activity() {
     private lateinit var search: EditText
     private lateinit var count: TextView
     private var revealIds = mutableSetOf<Long>()
+    private var onFilesPicked: ((List<Uri>) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -181,10 +184,9 @@ class MainActivity : Activity() {
             val cookieLp = LinearLayout.LayoutParams(-1, dp(48)); cookieLp.topMargin = dp(12)
             card.addView(cookieLine, cookieLp)
             val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
-            actions.addView(button("Salin cookie", {
-                val clip = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                clip.setPrimaryClip(ClipData.newPlainText("Roblox cookie", account.cookie))
-                Toast.makeText(this@MainActivity, "Cookie disalin. Jangan bagikan kepada siapa pun.", Toast.LENGTH_SHORT).show()
+            actions.addView(button("Salin user:cookie", {
+                val ok = copyText("${account.username}:${account.cookie}")
+                Toast.makeText(this@MainActivity, if (ok) "Username:cookie disalin. Jangan bagikan kepada siapa pun." else "Gagal menyalin.", Toast.LENGTH_SHORT).show()
             }, true))
             val actLp = LinearLayout.LayoutParams(-1, -2); actLp.topMargin = dp(10)
             actions.gravity = Gravity.END
@@ -263,6 +265,35 @@ class MainActivity : Activity() {
         val inputLp = LinearLayout.LayoutParams(-1, dp(170)); inputLp.topMargin = dp(12)
         box.addView(input, inputLp)
 
+        val fileLines = mutableListOf<String>()
+        val fileInfo = text("Belum ada file dipilih", 12f, muted).apply { setPadding(0, dp(4), 0, 0) }
+        val pickFiles = button("Pilih file .txt (bisa banyak)", {
+            onFilesPicked = { uris ->
+                fileLines.clear()
+                var readOk = 0
+                uris.forEach { uri ->
+                    try {
+                        contentResolver.openInputStream(uri)?.bufferedReader()?.use {
+                            fileLines.addAll(it.readLines())
+                            readOk++
+                        }
+                    } catch (_: Exception) {}
+                }
+                val total = fileLines.count { it.isNotBlank() }
+                val bad = uris.size - readOk
+                fileInfo.text = "$readOk file, $total baris" + if (bad > 0) " ($bad file gagal dibaca)" else ""
+            }
+            val pick = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "text/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+            try { startActivityForResult(pick, PICK_FILES) }
+            catch (_: ActivityNotFoundException) { Toast.makeText(this, "Tidak ada aplikasi file manager.", Toast.LENGTH_LONG).show() }
+        })
+        box.addView(pickFiles, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        box.addView(fileInfo)
+
         box.addView(text("Label untuk akun yang diimpor:", 12f, muted).apply { setPadding(0, dp(14), 0, dp(4)) })
         var chosenLabel = labels.firstOrNull() ?: "Lainnya"
         val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -290,13 +321,14 @@ class MainActivity : Activity() {
         renderChips()
 
         AlertDialog.Builder(this).setTitle("Impor banyak akun")
-            .setView(box).setNegativeButton("Batal", null)
+            .setView(ScrollView(this).apply { addView(box) }).setNegativeButton("Batal", null)
             .setPositiveButton("Impor", null).create().also { dialog ->
                 dialog.setOnShowListener {
                     dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                        val lines = input.text.toString().split("\n").map { it.trim() }.filter { it.isNotBlank() }
+                        val lines = (input.text.toString().split("\n") + fileLines)
+                            .map { it.replace("\uFEFF", "").trim() }.filter { it.isNotBlank() }
                         if (lines.isEmpty()) {
-                            Toast.makeText(this, "Tempel minimal satu baris.", Toast.LENGTH_SHORT).show(); return@setOnClickListener
+                            Toast.makeText(this, "Tempel teks atau pilih file dulu.", Toast.LENGTH_SHORT).show(); return@setOnClickListener
                         }
                         val targetLabel = newLabelInput.text.toString().trim().ifBlank { chosenLabel }
                         if (targetLabel.isBlank()) {
@@ -304,29 +336,31 @@ class MainActivity : Activity() {
                         }
                         var added = 0
                         var failed = 0
-                        lines.forEachIndexed { i, line ->
-                            // Format lama hasil ekspor: username,cookie,label — label-nya diabaikan, dipindah ke label pilihan di atas.
-                            val commaParts = line.split(",").map { it.trim() }
-                            // Format baru: username:cookie (split hanya pada titik dua pertama; cookie boleh mengandung ":")
-                            val colonParts = line.split(":", limit = 2).map { it.trim() }
-                            val (u, c) = when {
-                                commaParts.size >= 2 && commaParts[0].isNotBlank() && commaParts[1].isNotBlank() -> commaParts[0] to commaParts[1]
-                                colonParts.size == 2 && colonParts[0].isNotBlank() && colonParts[1].isNotBlank() -> colonParts[0] to colonParts[1]
-                                else -> "" to ""
+                        var duplicate = 0
+                        val known = accounts.map { it.cookie }.toMutableSet()
+                        val baseId = System.currentTimeMillis()
+                        lines.forEach { line ->
+                            val parsed = parseAccountLine(line)
+                            when {
+                                parsed == null -> failed++
+                                !known.add(parsed.second) -> duplicate++
+                                else -> {
+                                    val name = parsed.first.ifBlank { "Akun ${accounts.size + 1}" }
+                                    accounts.add(Account(baseId + added, name, parsed.second, targetLabel, ""))
+                                    added++
+                                }
                             }
-                            if (u.isNotBlank() && c.isNotBlank()) {
-                                accounts.add(Account(System.currentTimeMillis() + i, u, c, targetLabel, ""))
-                                added++
-                            } else failed++
                         }
                         if (added == 0) {
-                            Toast.makeText(this, "Tidak ada baris valid. Format: username:cookie", Toast.LENGTH_LONG).show()
+                            Toast.makeText(this, if (duplicate > 0) "Semua cookie sudah tersimpan." else "Tidak ada baris valid. Format: username:cookie", Toast.LENGTH_LONG).show()
                             return@setOnClickListener
                         }
                         if (!labels.contains(targetLabel)) labels.add(targetLabel)
                         saveVault(); dialog.dismiss()
                         refreshLabels()
-                        val msg = "$added akun ditambahkan ke label '$targetLabel'" + if (failed > 0) ", $failed baris dilewati (format salah)." else "."
+                        var msg = "$added akun ditambahkan ke label '$targetLabel'."
+                        if (duplicate > 0) msg += " $duplicate dobel dilewati."
+                        if (failed > 0) msg += " $failed baris format salah."
                         Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                     }
                 }
@@ -361,6 +395,8 @@ class MainActivity : Activity() {
         }
         box.addView(selectAllBtn, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(10); bottomMargin = dp(8) })
         box.addView(itemsScroll, LinearLayout.LayoutParams(-1, dp(220)))
+        val deleteAfter = CheckBox(this).apply { text = "Hapus akun setelah disalin"; setTextColor(white) }
+        box.addView(deleteAfter, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
 
         AlertDialog.Builder(this).setTitle("Pilih akun (${source.size})")
             .setView(box)
@@ -373,7 +409,7 @@ class MainActivity : Activity() {
                         val selected = source.filter { checked.contains(it.id) }
                         if (selected.isEmpty()) { Toast.makeText(this, "Centang minimal satu akun.", Toast.LENGTH_SHORT).show(); return@setOnClickListener }
                         dialog.dismiss()
-                        showExportFormatDialog(selected)
+                        showExportFormatDialog(selected, deleteAfter.isChecked)
                     }
                     dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
                         val selected = source.filter { checked.contains(it.id) }
@@ -394,19 +430,58 @@ class MainActivity : Activity() {
             }
     }
 
-    private fun showExportFormatDialog(selected: List<Account>) {
+    private fun showExportFormatDialog(selected: List<Account>, deleteAfter: Boolean) {
         val options = arrayOf("Username saja", "Cookie saja", "Username:Cookie", "Username,Cookie,Label (untuk impor ulang)")
-        AlertDialog.Builder(this).setTitle("Ekspor ${selected.size} akun").setItems(options) { _, which ->
+        val title = if (deleteAfter) "Salin lalu HAPUS ${selected.size} akun" else "Ekspor ${selected.size} akun"
+        AlertDialog.Builder(this).setTitle(title).setItems(options) { _, which ->
             val text = when (which) {
                 0 -> selected.joinToString("\n") { it.username }
                 1 -> selected.joinToString("\n") { it.cookie }
                 2 -> selected.joinToString("\n") { "${it.username}:${it.cookie}" }
                 else -> selected.joinToString("\n") { "${it.username},${it.cookie},${it.label}" }
             }
-            val clip = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
-            clip.setPrimaryClip(ClipData.newPlainText("Lucy export", text))
-            Toast.makeText(this, "${selected.size} akun disalin ke clipboard. Jangan bagikan ke siapa pun.", Toast.LENGTH_LONG).show()
+            if (deleteAfter && which == 0) {
+                AlertDialog.Builder(this)
+                    .setMessage("Yang disalin hanya username. Cookie ${selected.size} akun akan hilang permanen. Lanjut?")
+                    .setNegativeButton("Batal", null)
+                    .setPositiveButton("Salin & hapus") { _, _ -> finishExport(selected, text, true) }.show()
+            } else finishExport(selected, text, deleteAfter)
         }.show()
+    }
+
+    private fun finishExport(selected: List<Account>, text: String, deleteAfter: Boolean) {
+        // Hapus hanya kalau clipboard benar-benar berisi teksnya.
+        if (!copyText(text)) {
+            Toast.makeText(this, "Gagal menyalin (mungkin terlalu banyak). Tidak ada yang dihapus.", Toast.LENGTH_LONG).show()
+            return
+        }
+        var msg = "${selected.size} akun disalin ke clipboard."
+        if (deleteAfter) {
+            val ids = selected.map { it.id }.toSet()
+            accounts.removeAll { ids.contains(it.id) }
+            revealIds.removeAll(ids)
+            saveVault(); renderAccounts()
+            msg = "${selected.size} akun disalin lalu dihapus."
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    }
+
+    private fun copyText(value: String): Boolean = try {
+        val clip = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        clip.setPrimaryClip(ClipData.newPlainText("Lucy export", value))
+        clip.primaryClip?.getItemAt(0)?.text?.toString() == value
+    } catch (_: Exception) {
+        false
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != PICK_FILES || resultCode != RESULT_OK || data == null) return
+        val uris = mutableListOf<Uri>()
+        val clip = data.clipData
+        if (clip != null) for (i in 0 until clip.itemCount) uris.add(clip.getItemAt(i).uri)
+        else data.data?.let { uris.add(it) }
+        onFilesPicked?.invoke(uris)
     }
 
     private fun showMoveDialog(a: Account) {

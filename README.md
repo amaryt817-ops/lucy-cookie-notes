@@ -7,8 +7,10 @@ Project Android native (Kotlin) untuk mencatat akun dan cookie Roblox secara lok
 - Tambah, edit, hapus akun; pindahkan akun ke label lain.
 - Cari username/catatan, filter berdasarkan label.
 - Cookie disamarkan secara default, dapat ditampilkan sementara.
-- Tombol salin cookie.
+- Tombol salin `username:cookie`.
 - Impor banyak akun sekaligus: tempel beberapa baris `username:cookie` (titik dua pertama memisahkan username dari cookie), lalu pilih label yang sudah ada atau ketik nama label baru untuk seluruh akun yang diimpor.
+- Impor dari file `.txt` (bisa pilih banyak file sekaligus); baris berisi `username:cookie` atau cookie saja.
+- Opsi "Hapus akun setelah disalin" saat ekspor.
 - Ekspor dan hapus massal: centang akun mana saja (boleh lintas semua akun pada label aktif, atau "Pilih semua"), lalu pilih **Ekspor** (format: username saja, cookie saja, `username:cookie`, atau `username,cookie,label` untuk cadangan) atau **Hapus** untuk menghapus akun yang dicentang sekaligus.
 - Penyimpanan terenkripsi AES-256-GCM menggunakan Android Keystore.
 - Tidak meminta izin internet dan tidak mengirim data ke server.
