@@ -16,6 +16,12 @@ Project Android native (Kotlin) untuk mencatat akun dan cookie Roblox secara lok
 - Tidak meminta izin internet dan tidak mengirim data ke server.
 - Setiap build APK ditandatangani dengan kunci debug yang sama (`app/debug.keystore`, ikut tersimpan di repo ini), supaya APK versi baru bisa dipasang menimpa versi lama tanpa perlu uninstall dan tanpa kehilangan data vault.
 
+## Catatan & timer
+- Catatan ala Google Keep: kartu 2 kolom, pin, cari, label, arsip, sampah, simpan otomatis.
+- Menu samping: Catatan, Akun & Cookie, Pengingat, Label, Arsip, Sampah, Setelan.
+- Timer per baris catatan atau per akun: durasi atau tanggal & jam, bisa diedit, direset, dihapus.
+- Notifikasi saat waktu habis, tetap terjadwal setelah HP restart.
+
 ## Membuat APK
 1. Ekstrak ZIP ini.
 2. Buka folder `RobloxCookieNotes` melalui Android Studio (versi yang mendukung Android Gradle Plugin 8.6.1).

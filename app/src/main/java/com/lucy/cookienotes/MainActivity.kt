@@ -3,64 +3,143 @@ package com.lucy.cookienotes
 import android.app.*
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.content.*
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
-import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
-import org.json.JSONArray
-import org.json.JSONObject
-import java.nio.ByteBuffer
-import java.security.KeyStore
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
-
-data class Account(val id: Long, var username: String, var cookie: String, var label: String, var note: String)
 
 class MainActivity : Activity() {
     private val PICK_FILES = 41
-    private val bg = Color.rgb(16, 16, 20)
-    private val panel = Color.rgb(29, 29, 37)
-    private val panel2 = Color.rgb(38, 38, 48)
-    private val purple = Color.rgb(167, 139, 250)
-    private val white = Color.rgb(244, 242, 250)
-    private val muted = Color.rgb(157, 154, 171)
-    private val prefs by lazy { getSharedPreferences("vault", MODE_PRIVATE) }
-    private val accounts = mutableListOf<Account>()
-    private var labels = mutableListOf("A", "B", "C")
+    internal val bg = Color.rgb(16, 16, 20)
+    internal val panel = Color.rgb(29, 29, 37)
+    internal val panel2 = Color.rgb(38, 38, 48)
+    internal val purple = Color.rgb(167, 139, 250)
+    internal val white = Color.rgb(244, 242, 250)
+    internal val muted = Color.rgb(157, 154, 171)
+    internal var vault = VaultData()
+    private var vaultBroken = false
+    private val accounts get() = vault.accounts
+    private var labels
+        get() = vault.labels
+        set(value) { vault.labels = value }
+    internal val settings by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
     private var selectedLabel = "Semua"
+    private var accountQuery = ""
     private lateinit var list: LinearLayout
     private lateinit var search: EditText
     private lateinit var count: TextView
     private var revealIds = mutableSetOf<Long>()
     private var onFilesPicked: ((List<Uri>) -> Unit)? = null
 
+    internal lateinit var frame: FrameLayout
+    internal lateinit var content: LinearLayout
+    internal var drawer: View? = null
+    internal var floating: View? = null
+    internal var page = "notes"
+    internal var noteLabel = ""
+    internal var noteQuery = ""
+    internal var editing: Note? = null
+    internal val timerViews = mutableListOf<Pair<TextView, Timed>>()
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var savePending = false
+    private val delayedSave = Runnable { saveVault() }
+    private val tick = object : Runnable {
+        override fun run() {
+            timerViews.forEach { (view, target) -> if (target.timerEnd > 0) paintTimer(view, target) }
+            handler.postDelayed(this, 2000)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = bg
         window.navigationBarColor = bg
         loadVault()
-        buildScreen()
+        page = settings.getString("start", "notes") ?: "notes"
+        frame = FrameLayout(this).apply { setBackgroundColor(bg) }
+        // Android 15 menggambar di bawah status bar; beri jarak sesuai inset (termasuk keyboard).
+        frame.setOnApplyWindowInsetsListener { view, insets ->
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                val i = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
+                view.setPadding(i.left, i.top, i.right, i.bottom)
+                WindowInsets.CONSUMED
+            } else insets
+        }
+        frame.fitsSystemWindows = android.os.Build.VERSION.SDK_INT < 30
+        setContentView(frame)
+        render()
     }
 
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-    private fun rounded(color: Int, radius: Int = 18): GradientDrawable =
+    override fun onResume() {
+        super.onResume()
+        handler.post(tick)
+        if (!vaultBroken) Reminders.sync(this, vault)
+    }
+
+    override fun onPause() {
+        handler.removeCallbacks(tick)
+        if (savePending) saveVault()
+        super.onPause()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        when {
+            drawer != null -> closeDrawer()
+            editing != null -> closeEditor()
+            page != settings.getString("start", "notes") -> { page = settings.getString("start", "notes") ?: "notes"; render() }
+            else -> @Suppress("DEPRECATION") super.onBackPressed()
+        }
+    }
+
+    internal fun hideKeyboard() {
+        val manager = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+        manager.hideSoftInputFromWindow(frame.windowToken, 0)
+    }
+
+    /** Menggambar ulang halaman yang sedang aktif. */
+    internal fun render() {
+        closeDrawer()
+        floating?.let { frame.removeView(it) }
+        floating = null
+        timerViews.clear()
+        frame.removeAllViews()
+        content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), 0)
+        }
+        frame.addView(content)
+        val note = editing
+        if (note != null) { showEditor(note); return }
+        when (page) {
+            "accounts" -> buildScreen()
+            "reminders" -> showReminders()
+            "labels" -> showLabels()
+            "archive" -> showNotes(true)
+            "trash" -> showTrash()
+            "settings" -> showSettings()
+            else -> showNotes(false)
+        }
+    }
+
+    internal fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    internal fun rounded(color: Int, radius: Int = 18): GradientDrawable =
         GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
-    private fun text(value: String, size: Float, color: Int = white, bold: Boolean = false): TextView =
+    internal fun text(value: String, size: Float, color: Int = white, bold: Boolean = false): TextView =
         TextView(this).apply {
             text = value; textSize = size; setTextColor(color)
             if (bold) setTypeface(typeface, Typeface.BOLD)
         }
-    private fun button(value: String, action: () -> Unit, filled: Boolean = false): TextView =
+    internal fun button(value: String, action: () -> Unit, filled: Boolean = false): TextView =
         text(value, 14f, if (filled) bg else purple, true).apply {
             gravity = Gravity.CENTER
             setPadding(dp(14), dp(11), dp(14), dp(11))
@@ -68,15 +147,13 @@ class MainActivity : Activity() {
             setOnClickListener { action() }
         }
     private fun buildScreen() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setBackgroundColor(bg)
-            setPadding(dp(18), dp(20), dp(18), dp(12))
-        }
+        val root = content
         val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val heading = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(0, -2, 1f) }
         heading.addView(text("LUCY", 11f, purple, true))
-        heading.addView(text("Cookie Notes", 27f, white, true))
-        heading.addView(text("Simpan dan kelompokkan akun Roblox", 12f, muted))
+        heading.addView(text("Cookie Notes", 20f, white, true))
+        heading.addView(text("Akun Roblox", 12f, muted))
+        header.addView(menuButton(), LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(10) })
         header.addView(heading)
         val headerBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         headerBtns.addView(button("Impor", { showImportDialog() }), LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
@@ -100,7 +177,8 @@ class MainActivity : Activity() {
             setHintTextColor(muted); setTextColor(white); textSize = 14f
             setSingleLine(true); setPadding(dp(14), 0, dp(14), 0)
             background = rounded(panel2, 14)
-            addTextChangedListener(SimpleWatcher { renderAccounts() })
+            setText(accountQuery)
+            addTextChangedListener(SimpleWatcher { accountQuery = text.toString(); renderAccounts() })
         }
         val searchLp = LinearLayout.LayoutParams(-1, dp(48)); searchLp.topMargin = dp(14)
         root.addView(search, searchLp)
@@ -115,7 +193,6 @@ class MainActivity : Activity() {
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scroll.addView(list)
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        setContentView(root)
         renderLabels(labelRow)
         renderAccounts()
     }
@@ -138,6 +215,7 @@ class MainActivity : Activity() {
     private fun renderAccounts() {
         if (!::list.isInitialized) return
         list.removeAllViews()
+        timerViews.clear()
         count.text = "${accounts.size} akun tersimpan"
         val q = if (::search.isInitialized) search.text.toString().trim().lowercase() else ""
         val filtered = accounts.filter {
@@ -167,6 +245,10 @@ class MainActivity : Activity() {
                 val noteLp = LinearLayout.LayoutParams(-1, -2); noteLp.topMargin = dp(8)
                 card.addView(note, noteLp)
             }
+            if (account.timerEnd > 0) card.addView(timerLabel(account, 13f).apply {
+                setPadding(0, dp(8), 0, 0)
+                setOnClickListener { showTimerDialog(account) { saveVault(); renderAccounts() } }
+            })
             val cookieLine = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 background = rounded(panel2, 12); setPadding(dp(10), dp(4), dp(5), dp(4))
@@ -184,6 +266,8 @@ class MainActivity : Activity() {
             val cookieLp = LinearLayout.LayoutParams(-1, dp(48)); cookieLp.topMargin = dp(12)
             card.addView(cookieLine, cookieLp)
             val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
+            actions.addView(button("⏱ Timer", { showTimerDialog(account) { saveVault(); renderAccounts() } }),
+                LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
             actions.addView(button("Salin user:cookie", {
                 val ok = copyText("${account.username}:${account.cookie}")
                 Toast.makeText(this@MainActivity, if (ok) "Username:cookie disalin. Jangan bagikan kepada siapa pun." else "Gagal menyalin.", Toast.LENGTH_SHORT).show()
@@ -240,11 +324,7 @@ class MainActivity : Activity() {
                         if (!labels.contains(l)) labels.add(l)
                         if (existing == null) accounts.add(Account(System.currentTimeMillis(), u, c, l, note.text.toString().trim()))
                         else { existing.username = u; existing.cookie = c; existing.label = l; existing.note = note.text.toString().trim() }
-                        saveVault(); dialog.dismiss(); selectedLabel = "Semua"
-                        val row = (search.parent as? ViewGroup)?.parent
-                        val labelRow = findViewById<ViewGroup>(android.R.id.content).findViewWithTag<View>("labels")
-                        if (labelRow is LinearLayout) renderLabels(labelRow)
-                        renderAccounts()
+                        saveVault(); dialog.dismiss(); refreshLabels()
                     }
                 }
                 dialog.show()
@@ -518,17 +598,10 @@ class MainActivity : Activity() {
                                         .setNegativeButton("Batal", null).setPositiveButton("Simpan") { _, _ ->
                                             val new = edit.text.toString().trim()
                                             if (new.isNotBlank() && !labels.contains(new)) {
-                                                labels[index] = new; accounts.filter { it.label == old }.forEach { it.label = new }
-                                                saveVault(); refreshLabels()
+                                                renameLabel(old, new); refreshLabels()
                                             }
                                         }.show()
-                                } else {
-                                    AlertDialog.Builder(this).setMessage("Akun pada label ini akan dipindahkan ke 'Lainnya'.")
-                                        .setNegativeButton("Batal", null).setPositiveButton("Hapus") { _, _ ->
-                                            labels.remove(old); accounts.filter { it.label == old }.forEach { it.label = "Lainnya" }
-                                            saveVault(); refreshLabels()
-                                        }.show()
-                                }
+                                } else confirmDeleteLabel(old)
                             }.show()
                         }.show()
                     }
@@ -537,68 +610,34 @@ class MainActivity : Activity() {
             }
     }
 
-    private fun refreshLabels() {
+    internal fun refreshLabels() {
         selectedLabel = "Semua"
-        val row = findViewById<ViewGroup>(android.R.id.content).findViewWithTag<View>("labels")
-        if (row is LinearLayout) renderLabels(row)
-        renderAccounts()
+        render()
     }
 
     private fun loadVault() {
-        try {
-            val encrypted = prefs.getString("data", null) ?: return
-            val raw = Base64.decode(encrypted, Base64.DEFAULT)
-            val buffer = ByteBuffer.wrap(raw)
-            val iv = ByteArray(buffer.int).also { buffer.get(it) }
-            val cipherText = ByteArray(buffer.remaining()).also { buffer.get(it) }
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, getKey(), GCMParameterSpec(128, iv))
-            val json = JSONObject(String(cipher.doFinal(cipherText), Charsets.UTF_8))
-            labels = mutableListOf<String>().apply {
-                val arr = json.optJSONArray("labels") ?: JSONArray()
-                for (i in 0 until arr.length()) add(arr.getString(i))
-            }.ifEmpty { mutableListOf("A", "B", "C") }
-            accounts.clear()
-            val arr = json.optJSONArray("accounts") ?: JSONArray()
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                accounts.add(Account(o.getLong("id"), o.getString("username"), o.getString("cookie"), o.optString("label", "A"), o.optString("note", "")))
-            }
-        } catch (_: Exception) {
+        val loaded = Vault.load(this)
+        if (loaded == null) {
+            // Jangan pernah menimpa data yang gagal dibuka.
+            vaultBroken = true
             Toast.makeText(this, "Data vault tidak dapat dibuka. Data tidak dihapus.", Toast.LENGTH_LONG).show()
-        }
+        } else vault = loaded
     }
 
-    private fun saveVault() {
-        try {
-            val json = JSONObject()
-            json.put("labels", JSONArray(labels))
-            val arr = JSONArray()
-            accounts.forEach { a ->
-                arr.put(JSONObject().put("id", a.id).put("username", a.username).put("cookie", a.cookie).put("label", a.label).put("note", a.note))
-            }
-            json.put("accounts", arr)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, getKey())
-            val iv = cipher.iv
-            val encrypted = cipher.doFinal(json.toString().toByteArray(Charsets.UTF_8))
-            val packed = ByteBuffer.allocate(4 + iv.size + encrypted.size).putInt(iv.size).put(iv).put(encrypted).array()
-            prefs.edit().putString("data", Base64.encodeToString(packed, Base64.NO_WRAP)).apply()
-        } catch (_: Exception) {
+    internal fun scheduleSave() {
+        savePending = true
+        handler.removeCallbacks(delayedSave)
+        handler.postDelayed(delayedSave, 400)
+    }
+
+    internal fun saveVault() {
+        handler.removeCallbacks(delayedSave)
+        savePending = false
+        if (vaultBroken || !Vault.save(this, vault)) {
             Toast.makeText(this, "Gagal menyimpan vault.", Toast.LENGTH_LONG).show()
+            return
         }
-    }
-
-    private fun getKey(): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey("lucy_cookie_vault", null) as? SecretKey)?.let { return it }
-        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        generator.init(KeyGenParameterSpec.Builder("lucy_cookie_vault",
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setRandomizedEncryptionRequired(true).build())
-        return generator.generateKey()
+        Reminders.sync(this, vault)
     }
 }
 
